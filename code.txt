@@ -1,0 +1,230 @@
+/* Smart Medicine Box with Detailed Messages + Missed Medicine Detection
+   - IR sensors only work during active reminder
+   - Outside IR stops buzzer immediately and unlocks box
+   - Inside IR confirms medicine taken and locks box
+   - If box opened but no medicine taken in 30s → notify caregiver (servo stays unlocked)
+*/
+
+#include <ESP8266WiFi.h>
+#include <WiFiClientSecure.h>
+#include <NTPClient.h>
+#include <WiFiUdp.h>
+#include <Servo.h>
+
+// ---------- CONFIG ----------
+const char* WIFI_SSID = "rajendhar";
+const char* WIFI_PASS = "123123123";
+
+const String BOT_TOKEN = "7872314468:AAHNfx5X6X4v_1OSG69zP4A3bgS7wbv8tJw";
+const String CAREGIVER_CHAT_ID = "6953837951";
+
+// medicine schedule (HH:MM)
+const char* scheduleTimes[] = { "16:43", "12:31", "20:00" };
+const int SCHEDULE_COUNT = sizeof(scheduleTimes) / sizeof(scheduleTimes[0]);
+
+// pins
+const int IR_OUTSIDE = D5;
+const int IR_INSIDE  = D6;
+const int SERVO_PIN  = D1;
+const int BUZZER_PIN = D2;
+const int LED_PIN    = D3;
+
+// servo positions
+const int LOCK_POS = 0;    // closed
+const int UNLOCK_POS = 180; // open
+
+// ---------- globals ----------
+WiFiUDP ntpUDP;
+NTPClient timeClient(ntpUDP, "pool.ntp.org", 19800, 60000);
+
+WiFiClientSecure client;
+Servo myservo;
+
+int lastReminderDay[SCHEDULE_COUNT] = {0};
+bool reminderActive = false;
+bool boxOpened = false;
+unsigned long boxOpenedTime = 0; // track when box was unlocked
+
+// ---------- URL encode ----------
+String urlEncode(const String &str) {
+  String encoded = "";
+  char buf[5];
+  for (size_t i = 0; i < str.length(); i++) {
+    char c = str[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+        c == '-' || c == '_' || c == '.' || c == '~') {
+      encoded += c;
+    } else if (c == ' ') {
+      encoded += '+';
+    } else {
+      sprintf(buf, "%%%02X", (unsigned char)c);
+      encoded += String(buf);
+    }
+  }
+  return encoded;
+}
+
+// ---------- Telegram ----------
+bool sendTelegram(const String &chat_id, const String &text) {
+  if (!client.connect("api.telegram.org", 443)) {
+    Serial.println("❌ Failed to connect to Telegram API");
+    return false;
+  }
+  String path = "/bot" + BOT_TOKEN + "/sendMessage?chat_id=" + chat_id + "&text=" + urlEncode(text);
+  client.print(String("GET ") + path + " HTTP/1.1\r\n"
+               + "Host: api.telegram.org\r\n"
+               + "Connection: close\r\n\r\n");
+  client.stop();
+  return true;
+}
+
+void notifyCaregiver(const String &message) {
+  Serial.println("📩 Sending to caregiver: " + message);
+  sendTelegram(CAREGIVER_CHAT_ID, message);
+}
+
+// ---------- Hardware control ----------
+void openBox() {
+  myservo.write(UNLOCK_POS);
+  Serial.println("🔓 Servo: UNLOCK (Box opened)");
+  notifyCaregiver("📦 Box UNLOCKED for patient.");
+  boxOpened = true;
+  boxOpenedTime = millis();
+}
+
+void closeBox() {
+  myservo.write(LOCK_POS);
+  Serial.println("🔒 Servo: LOCK (Box closed)");
+  notifyCaregiver("✅ Box LOCKED after action.");
+  boxOpened = false;
+}
+
+// buzzer + LED but stop if outside IR is detected
+bool playBuzzerBlinkInterruptible(int secondsTotal = 10) {
+  Serial.println("🔔 Buzzer + LED alert started.");
+  unsigned long t0 = millis();
+  while (millis() - t0 < (unsigned long)secondsTotal * 1000UL) {
+    if (digitalRead(IR_OUTSIDE) == LOW) {
+      digitalWrite(BUZZER_PIN, LOW);
+      digitalWrite(LED_PIN, LOW);
+      Serial.println("✋ Outside IR detected → stopping buzzer, unlocking box.");
+      notifyCaregiver("👀 Patient detected near box. Unlocking...");
+      openBox();
+      return true; // interrupted
+    }
+
+    digitalWrite(BUZZER_PIN, HIGH);
+    digitalWrite(LED_PIN, HIGH);
+    delay(200);
+    digitalWrite(BUZZER_PIN, LOW);
+    digitalWrite(LED_PIN, LOW);
+    delay(200);
+  }
+  Serial.println("🔕 Buzzer + LED alert finished (no outside IR).");
+  return false; // not interrupted
+}
+
+// ---------- Reminder ----------
+void runReminder(const char* medTime) {
+  reminderActive = true;
+  Serial.println("⏰ Starting reminder for " + String(medTime));
+  notifyCaregiver("⏰ Reminder: Medicine scheduled at " + String(medTime));
+
+  for (int attempt = 1; attempt <= 3 && reminderActive; ++attempt) {
+    Serial.printf("📢 Reminder attempt %d of 3\n", attempt);
+
+    // buzzer, allow outside IR to stop early
+    bool interrupted = playBuzzerBlinkInterruptible(10);
+    if (interrupted) return; // box unlocked already
+
+    // check inside IR -> medicine taken
+    if (digitalRead(IR_INSIDE) == LOW) {
+      Serial.println("🤲 Inside IR detected → Medicine taken.");
+      notifyCaregiver("💊 Medicine taken (confirmed by hand detection).");
+      closeBox();
+      reminderActive = false;
+      return;
+    }
+
+    if (attempt < 3) {
+      Serial.println("⏳ Waiting 60s before next reminder attempt...");
+      delay(60000);
+    } else {
+      Serial.println("⚠ No response after all attempts → Missed dose.");
+      notifyCaregiver("⚠ Missed dose: patient did not respond.");
+    }
+  }
+  reminderActive = false;
+}
+
+// ---------- Setup ----------
+void setup() {
+  Serial.begin(115200);
+  delay(100);
+
+  pinMode(IR_OUTSIDE, INPUT);
+  pinMode(IR_INSIDE, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);
+
+  myservo.attach(SERVO_PIN);
+  closeBox(); // start locked
+
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print("🌐 Connecting to WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500); Serial.print(".");
+  }
+  Serial.println("\n✅ WiFi connected: " + WiFi.localIP().toString());
+
+  timeClient.begin();
+  timeClient.update();
+
+  client.setInsecure();
+  Serial.println("✅ System ready.");
+}
+
+// ---------- Loop ----------
+void loop() {
+  timeClient.update();
+  int hour = timeClient.getHours();
+  int minute = timeClient.getMinutes();
+  int dayOfYear = (timeClient.getEpochTime() / 86400UL);
+
+  // check schedule
+  for (int i = 0; i < SCHEDULE_COUNT; ++i) {
+    String sch = String(scheduleTimes[i]);
+    int sh = atoi(sch.substring(0, 2).c_str());
+    int sm = atoi(sch.substring(3, 5).c_str());
+    if (sh == hour && sm == minute && lastReminderDay[i] != dayOfYear) {
+      lastReminderDay[i] = dayOfYear;
+      runReminder(sch.c_str());
+    }
+  }
+
+  // IR sensors only work during reminder
+  if (reminderActive) {
+    if (digitalRead(IR_OUTSIDE) == LOW && !boxOpened) {
+      Serial.println("✋ Outside IR detected → Unlocking box immediately.");
+      openBox();
+    }
+    if (digitalRead(IR_INSIDE) == LOW) {
+      Serial.println("🤲 Inside IR detected → Medicine taken, closing box.");
+      notifyCaregiver("💊 Medicine taken (hand confirmed).");
+      closeBox();
+      reminderActive = false;
+    }
+  }
+
+  // check if box was opened but medicine not taken within 30s
+  if (boxOpened && reminderActive) {
+    if ((millis() - boxOpenedTime) > 30000) { // 30 seconds
+      Serial.println("⚠ Box opened but medicine not taken in 30s!");
+      notifyCaregiver("⚠ Box opened but medicine not taken within 30 seconds!");
+      // Do not lock the box, only notify
+      reminderActive = false; // stop reminder cycle
+    }
+  }
+
+  delay(500);
+}
